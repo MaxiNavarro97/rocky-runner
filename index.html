@@ -455,10 +455,23 @@ const FLYING_OBS = [
 
 function randFrom(arr) { return arr[Math.floor(Math.random()*arr.length)]; }
 
+// Thematic labels shown the first time each obstacle type appears (product pitch tie-in)
+const OB_LABELS = {
+  error:'¡Error en prod!', hourglass:'Query eterna', headache:'Dolor de datos',
+  burning:'Dashboard en llamas', todo:'Backlog infinito', spinner:'Cargando…',
+  clock:'Horas perdidas', cloud:'Datos perdidos', alert:'Alerta crítica', drone:'Excel manual',
+};
+function firstLabel(t) {
+  if (seenObs[t.name]) return null;
+  seenObs[t.name] = true;
+  return OB_LABELS[t.name] || null;
+}
+
 function makeGround() {
   const t = randFrom(GROUND_OBS);
   const ow = t.bw*SC, oh = t.bh*SC;
-  return { type:t, flying:false, x:W+20, prevX:W+20, y:GY-oh, prevY:GY-oh, w:ow, h:oh };
+  return { type:t, flying:false, x:W+20, prevX:W+20, y:GY-oh, prevY:GY-oh, w:ow, h:oh,
+           label:firstLabel(t) };
 }
 
 function makeFlying() {
@@ -467,7 +480,7 @@ function makeFlying() {
   const aboveGround = (t.minAb + Math.random()*(t.maxAb-t.minAb)) * SC;
   const baseY = GY - oh - aboveGround;
   return { type:t, flying:true, x:W+20, prevX:W+20, y:baseY, prevY:baseY, baseY, w:ow, h:oh,
-           sineOff: Math.random()*Math.PI*2 };
+           sineOff: Math.random()*Math.PI*2, label:firstLabel(t) };
 }
 
 // ── Player ────────────────────────────────────────────────────────────────────
@@ -564,15 +577,27 @@ const snd = (() => {
     [392,1],[330,0.5],[294,0.5],[261,2],
   ];
 
-  function scheduleMusic() {
-    if (!musicOn) return;
-    const [freq, beats] = SONG[musicStep % SONG.length];
-    tone(freq, beats * BEAT * 0.88, ctx().currentTime, 'square', 0.04);
-    // Bass note
-    tone(freq / 2, beats * BEAT * 0.6, ctx().currentTime, 'sine', 0.03);
-    musicStep++;
-    musicTimer = setTimeout(scheduleMusic, beats * BEAT * 1000);
+  // Lookahead scheduler: notes are queued on audioContext.currentTime, so the
+  // timer only needs to fire "often enough" — no drift, no GC-sensitive timing.
+  let nextNoteTime = 0;
+  function schedulerTick() {
+    const c = ctx();
+    while (nextNoteTime < c.currentTime + 0.18) {
+      const [freq, beats] = SONG[musicStep % SONG.length];
+      tone(freq, beats * BEAT * 0.88, nextNoteTime, 'square', 0.04);
+      // Bass note
+      tone(freq / 2, beats * BEAT * 0.6, nextNoteTime, 'sine', 0.03);
+      nextNoteTime += beats * BEAT;
+      musicStep++;
+    }
   }
+  function startScheduler() {
+    if (musicTimer) return;
+    nextNoteTime = ctx().currentTime + 0.06;
+    schedulerTick();
+    musicTimer = setInterval(schedulerTick, 50);
+  }
+  function stopScheduler() { clearInterval(musicTimer); musicTimer = null; }
 
   return {
     jump()  { const t=ctx().currentTime; tone(440,0.07,t); tone(660,0.07,t+0.06); },
@@ -582,12 +607,12 @@ const snd = (() => {
     coin()  { const t=ctx().currentTime; tone(988,0.05,t,'square',0.05); tone(1319,0.08,t+0.05,'square',0.05); },
     coffee(){ const t=ctx().currentTime; [659,784,988,1319].forEach((f,i)=>tone(f,0.09,t+i*0.05,'triangle',0.05)); },
     powerup(){ const t=ctx().currentTime; [392,523,659,784,1047].forEach((f,i)=>tone(f,0.12,t+i*0.07,'square',0.06)); },
-    startMusic() { if (musicOn && !musicTimer) scheduleMusic(); },
-    stopMusic()  { clearTimeout(musicTimer); musicTimer=null; },
+    startMusic() { if (musicOn) startScheduler(); },
+    stopMusic()  { stopScheduler(); },
     toggleMusic() {
       musicOn = !musicOn;
-      if (musicOn) scheduleMusic();
-      else { clearTimeout(musicTimer); musicTimer=null; }
+      if (musicOn) startScheduler();
+      else stopScheduler();
       return musicOn;
     },
     isMusicOn() { return musicOn; },
@@ -595,9 +620,12 @@ const snd = (() => {
 })();
 
 // ── Game state ────────────────────────────────────────────────────────────────
+// localStorage crashes in some incognito modes — wrap it
+function lsGet(k){ try { return localStorage.getItem(k); } catch(e){ return null; } }
+function lsSet(k,v){ try { localStorage.setItem(k,v); } catch(e){} }
 let state='waiting', score=0, frame=0, speed=4.0;
 let moveSpeed = speed*1.28;  // px/frame scaled by SC; recomputed each frame & on resize
-let highScore = parseInt(localStorage.getItem('rockyRunnerHS')||'0');
+let highScore = parseInt(lsGet('rockyRunnerHS')||'0');
 let obstacles=[], particles=[], collectibles=[];
 let jumpHeld = false;
 let nextRestAt = 600;   // score at which next rest zone triggers
@@ -605,6 +633,13 @@ let shieldT = 0;        // shield frames remaining
 let lastPU = 0;         // last power-up milestone granted
 let puFlash = null;     // {txt, col, t} banner when power-up granted
 let nextCoffeeAt = 600; // score at which the next coffee (shield) spawns
+let paused = false;     // only meaningful while playing
+let hitStopT = 0;       // frames of freeze after a crash (hit-stop)
+let shakeT = 0;         // screen shake frames remaining
+let flashT = 0;         // red flash frames remaining
+let deathAt = 0;        // timestamp of death (restart debounce)
+let coinsRun = 0;       // coins collected this run (Game Over summary)
+const seenObs = {};     // obstacle types already introduced (first-time labels)
 
 // ── Gap calculation ───────────────────────────────────────────────────────────
 function gapMin() {
@@ -981,6 +1016,7 @@ function drawOverlay(title, tcol, lines) {
 
 // ── Update ────────────────────────────────────────────────────────────────────
 function update() {
+  if (hitStopT > 0) { hitStopT--; return; }   // hit-stop: freeze the whole sim briefly
   frame++;
   moveSpeed = speed * SC;   // keep world speed proportional to canvas size
 
@@ -996,6 +1032,11 @@ function update() {
     p.life-=p.decay;
     if (p.life<=0) particles.splice(i,1);
   }
+
+  // FX timers run in any state (shake/flash continue into 'dead', banner fades out)
+  if (shakeT>0) shakeT--;
+  if (flashT>0) flashT--;
+  if (puFlash) { puFlash.t--; if (puFlash.t<=0) puFlash=null; }
 
   if (state!=='playing') return;
 
@@ -1021,7 +1062,6 @@ function update() {
 
   // Decrement power-up timers
   if (shieldT>0) shieldT--;
-  if (puFlash)   { puFlash.t--; if (puFlash.t<=0) puFlash=null; }
 
   player.update();
 
@@ -1046,16 +1086,21 @@ function update() {
         // Shield absorbs the hit: vaporize obstacle, keep running
         spawnShieldFx(o.x+o.w/2, o.y+o.h/2);
         obstacles.splice(i,1);
+        shakeT = Math.max(shakeT, 6);
         snd.blip();
         continue;
       }
       state='dead';
+      deathAt = performance.now();
+      hitStopT = 5;   // ~80ms freeze
+      shakeT = 18;
+      flashT = 12;
       spawnDeathFx();
       snd.die();
       snd.stopMusic();
       if (score>highScore) {
         highScore=score;
-        localStorage.setItem('rockyRunnerHS',Math.floor(highScore));
+        lsSet('rockyRunnerHS',Math.floor(highScore));
       }
     }
   }
@@ -1075,6 +1120,7 @@ function update() {
         spawnShieldFx(c.x, c.y); snd.powerup();
       } else {
         score += 50;     // fixed points, no combo
+        coinsRun++;
         spawnPickFx(c.x, c.y, '#F0A500'); snd.coin();
       }
       collectibles.splice(i,1);
@@ -1086,6 +1132,11 @@ function update() {
 function draw(alpha=1) {
   const lerp = (a,b) => a + (b-a)*alpha;
   ctx.clearRect(0,0,W,H);
+  ctx.save();
+  if (shakeT>0) {
+    const m = shakeT*0.5*SC;
+    ctx.translate((Math.random()-0.5)*m, (Math.random()-0.5)*m);
+  }
   drawSky();
   drawParallax();
   drawGround();
@@ -1103,6 +1154,15 @@ function draw(alpha=1) {
     ctx.save(); ctx.textAlign='left';
     o.type.draw(ix, iy, o.w, o.h, frame);
     ctx.restore();
+    if (o.label) {
+      ctx.font=`${14*SC}px VT323`; ctx.textAlign='center';
+      ctx.fillStyle='rgba(15,7,32,0.7)';
+      const tw=ctx.measureText(o.label).width;
+      ctx.fillRect(ix+o.w/2-tw/2-4*SC, iy-22*SC, tw+8*SC, 16*SC);
+      ctx.fillStyle='#FFD37A';
+      ctx.fillText(o.label, ix+o.w/2, iy-10*SC);
+      ctx.textAlign='left';
+    }
   });
 
   if (state!=='dead' || frame%8<5) player.draw(lerp(player.prevY, player.y));
@@ -1113,17 +1173,14 @@ function draw(alpha=1) {
     ctx.fillRect(p.x-p.sz/2, p.y-p.sz/2, p.sz, p.sz);
   });
   ctx.globalAlpha=1;
+  ctx.restore();   // end shake translate
+
+  if (flashT>0) {
+    ctx.fillStyle=`rgba(226,59,59,${(flashT/12)*0.35})`;
+    ctx.fillRect(0,0,W,H);
+  }
 
   drawHUD();
-
-  // Power-up flash banner
-  if (puFlash) {
-    ctx.globalAlpha = Math.min(1, puFlash.t/30);
-    ctx.textAlign='center';
-    ctx.fillStyle=puFlash.col; ctx.font=`${14*SC}px 'Press Start 2P'`;
-    ctx.fillText(puFlash.txt, W/2, GY*0.4);
-    ctx.textAlign='left'; ctx.globalAlpha=1;
-  }
 
   if (state==='waiting') {
     ctx.fillStyle='rgba(15,7,32,0.80)'; ctx.fillRect(0,0,W,H);
@@ -1156,19 +1213,90 @@ function draw(alpha=1) {
     const rec = Math.floor(score)>=Math.floor(highScore);
     drawOverlay('GAME OVER','#E23B3B',[
       {txt:'Score: '+Math.floor(score), col:'#F0A500', bold:true, sz:20},
-      rec ? {txt:'✦  NUEVO RECORD  ✦', col:'#FF6EFF', bold:true} : {txt:''},
-      {txt:''},
+      rec ? {txt:'✦  NUEVO RECORD  ✦', col:'#FF6EFF', bold:true}
+          : {txt:'Monedas: '+coinsRun+'  (+'+(coinsRun*50)+' pts)', col:'#FFD37A', sz:16},
+      rec ? {txt:'Monedas: '+coinsRun+'  (+'+(coinsRun*50)+' pts)', col:'#FFD37A', sz:16} : {txt:''},
       {txt:'ESPACIO  ·  CLICK  ·  TAP  para reiniciar', col:'#9B59D9'},
     ]);
+    drawGOButtons();
+    // CTA tagline
+    ctx.textAlign='center';
+    ctx.fillStyle='#9B7FD0'; ctx.font=`${13*SC}px VT323`;
+    ctx.fillText('✦ powered by Rocky Platform · BI conversacional ✦', W/2, H*0.95);
+    ctx.textAlign='left';
+  } else {
+    goBtns = null;
+  }
+  if (paused && state==='playing') {
+    drawOverlay('PAUSA','#F0A500',[
+      {txt:'P · ESC  ·  TAP  para continuar', col:'#CFC2E8'},
+    ]);
+  }
+
+  // Power-up flash banner (last: must stay visible over overlays, e.g. '¡COPIADO!')
+  if (puFlash) {
+    ctx.globalAlpha = Math.min(1, puFlash.t/30);
+    ctx.textAlign='center';
+    ctx.fillStyle=puFlash.col; ctx.font=`${14*SC}px 'Press Start 2P'`;
+    ctx.fillText(puFlash.txt, W/2, GY*0.4);
+    ctx.textAlign='left'; ctx.globalAlpha=1;
+  }
+}
+
+// ── Game Over buttons (canvas-drawn, hit-tested on click/tap) ────────────────────
+const GAME_URL  = 'https://maxinavarro97.github.io/rocky-runner/';
+const ROCKY_URL = '';   // ← URL pública de Rocky Platform cuando exista; '' oculta el botón
+let goBtns = null;
+function drawGOButtons() {
+  ctx.font = `${15*SC}px VT323`;
+  const defs = [{ id:'share', txt:'COMPARTIR SCORE', col:'#F0A500' }];
+  if (ROCKY_URL) defs.push({ id:'cta', txt:'CONOCÉ ROCKY PLATFORM', col:'#4ECDC4' });
+  const pad=12*SC, bh=26*SC, gap=14*SC;
+  const ws = defs.map(d=>ctx.measureText(d.txt).width+pad*2);
+  let x = W/2 - (ws.reduce((a,b)=>a+b,0)+gap*(defs.length-1))/2;
+  const y = H*0.80;
+  goBtns = {};
+  ctx.textAlign='center';
+  defs.forEach((d,i)=>{
+    const bw=ws[i];
+    ctx.fillStyle='rgba(45,27,105,0.9)'; ctx.fillRect(x,y,bw,bh);
+    ctx.strokeStyle=d.col; ctx.lineWidth=2*SC; ctx.strokeRect(x,y,bw,bh);
+    ctx.fillStyle=d.col;
+    ctx.fillText(d.txt, x+bw/2, y+bh*0.68);
+    goBtns[d.id]={x,y,w:bw,h:bh};
+    x += bw+gap;
+  });
+  ctx.textAlign='left';
+}
+
+function shareScore() {
+  const txt = `🏃 Hice ${Math.floor(score)} puntos en Rocky Runner. ¿Me superás? ${GAME_URL}`;
+  if (navigator.share) {
+    navigator.share({ text: txt }).catch(()=>{});
+  } else if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(txt)
+      .then(()=>{ puFlash = { txt:'¡COPIADO!', col:'#4ECDC4', t:90 }; })
+      .catch(()=>{});
   }
 }
 
 // ── Input ─────────────────────────────────────────────────────────────────────
+function togglePause(force) {
+  if (state!=='playing') return;
+  const want = (force===undefined) ? !paused : force;
+  if (want===paused) return;
+  paused = want;
+  if (paused) snd.stopMusic(); else snd.startMusic();
+}
+
 function handlePress() {
+  if (paused) { togglePause(false); return; }   // tap resumes, doesn't jump
   if (state==='waiting'||state==='dead') {
+    // debounce: avoid restarting with the same tap that was the last jump
+    if (state==='dead' && performance.now()-deathAt < 600) return;
     obstacles=[]; particles=[]; collectibles=[]; frame=0; score=0; speed=4.0;
     nextRestAt=600; jumpHeld=false;
-    shieldT=0; lastPU=0; puFlash=null; nextCoffeeAt=600;
+    shieldT=0; lastPU=0; puFlash=null; nextCoffeeAt=600; coinsRun=0;
     player.init();
     state='playing';
     snd.startMusic();
@@ -1178,8 +1306,28 @@ function handlePress() {
 }
 function handleRelease() { jumpHeld = false; }
 
+// Pointer press with Game Over button hit-testing
+function canvasPoint(e) {
+  const r = canvas.getBoundingClientRect();
+  const t = e.touches ? e.touches[0] : e;
+  return { x:(t.clientX-r.left)*(canvas.width/r.width), y:(t.clientY-r.top)*(canvas.height/r.height) };
+}
+function pressAt(p) {
+  if (state==='dead' && goBtns) {
+    for (const [id,b] of Object.entries(goBtns)) {
+      if (p.x>=b.x && p.x<=b.x+b.w && p.y>=b.y && p.y<=b.y+b.h) {
+        if (id==='share') shareScore();
+        else if (ROCKY_URL) window.open(ROCKY_URL, '_blank');
+        return;
+      }
+    }
+  }
+  handlePress();
+}
+
 document.addEventListener('keydown', e => {
   if (e.code==='Space'||e.code==='ArrowUp') { e.preventDefault(); handlePress(); }
+  if (e.code==='KeyP'||e.code==='Escape') togglePause();
   if (e.code==='KeyM') {
     const on = snd.toggleMusic();
     // brief visual feedback handled in HUD
@@ -1188,10 +1336,14 @@ document.addEventListener('keydown', e => {
 document.addEventListener('keyup', e => {
   if (e.code==='Space'||e.code==='ArrowUp') handleRelease();
 });
-canvas.addEventListener('mousedown', handlePress);
+canvas.addEventListener('mousedown', e=>pressAt(canvasPoint(e)));
 canvas.addEventListener('mouseup', handleRelease);
-canvas.addEventListener('touchstart', e=>{ e.preventDefault(); handlePress(); },{passive:false});
+canvas.addEventListener('touchstart', e=>{ e.preventDefault(); pressAt(canvasPoint(e)); },{passive:false});
 canvas.addEventListener('touchend', e=>{ e.preventDefault(); handleRelease(); },{passive:false});
+
+// Auto-pause when the tab/window loses focus
+document.addEventListener('visibilitychange', () => { if (document.hidden) togglePause(true); });
+window.addEventListener('blur', () => togglePause(true));
 
 // ── Global helpers ─────────────────────────────────────────────────────────────
 function toggleMusic() {
@@ -1218,11 +1370,23 @@ let lastT = performance.now(), acc = 0;
 function loop(now) {
   acc += Math.min(now - lastT, 100);   // clamp to avoid spiral after a freeze
   lastT = now;
-  while (acc >= STEP) { update(); acc -= STEP; }
-  draw(acc / STEP);                    // interpolate render between sim steps
+  while (acc >= STEP) { if (!paused) update(); acc -= STEP; }
+  draw(paused ? 1 : acc / STEP);       // interpolate render between sim steps
   requestAnimationFrame(loop);
 }
-requestAnimationFrame(loop);
+
+// Wait for fonts + Rocky sprite before the first frame (no text/sprite pop-in).
+// Race against a 2.5s timeout so the game never hangs if a CDN is unreachable.
+const assetsReady = [];
+if (document.fonts && document.fonts.load) {
+  assetsReady.push(document.fonts.load("12px 'Press Start 2P'"));
+  assetsReady.push(document.fonts.load("12px VT323"));
+}
+if (!rockyImg.complete) {
+  assetsReady.push(new Promise(res => { rockyImg.onload = res; rockyImg.onerror = res; }));
+}
+Promise.race([Promise.all(assetsReady), new Promise(res => setTimeout(res, 2500))])
+  .then(() => { lastT = performance.now(); requestAnimationFrame(loop); });
 </script>
 </body>
 </html>

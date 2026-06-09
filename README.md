@@ -5,6 +5,6 @@ Esquivá errores, reportes rotos y datos perdidos. Saltá, juntá monedas y agar
 
 🎮 **Jugar:** abrí `index.html` (o la URL desplegada).
 
-Controles: `ESPACIO` / `CLICK` / `TAP` para saltar (doble salto disponible) · `M` música · botón de pantalla completa.
+Controles: `ESPACIO` / `CLICK` / `TAP` para saltar (doble salto disponible) · `P` / `ESC` pausa · `M` música · botón de pantalla completa.
 
 Hecho con HTML5 Canvas, sin dependencias.
